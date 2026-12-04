@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare release artifacts and SHA-256 checksum
+        shell: pwsh
+        run: |
+          Copy-Item target/release/AutoLogNet.exe ./AutoLogNet.exe -Force
+          $hash = (Get-FileHash ./AutoLogNet.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  AutoLogNet.exe" | Out-File -FilePath ./AutoLogNet.exe.sha256 -Encoding ascii -NoNewline
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            AutoLogNet.exe
+            AutoLogNet.exe.sha256
