@@ -2,14 +2,15 @@
 
 [![CI](https://github.com/nvhl/HCMUS-auto-net-log/actions/workflows/ci.yml/badge.svg)](https://github.com/nvhl/HCMUS-auto-net-log/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nvhl/HCMUS-auto-net-log?label=Download)](https://github.com/nvhl/HCMUS-auto-net-log/releases/latest)
-[![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4)](#cách-tải-và-dùng)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4)](#cách-tải-và-dùng-trên-windows)
+[![Mobile: Android & iOS](https://img.shields.io/badge/Mobile-Android%20%26%20iOS-3DDC84)](#bản-cho-điện-thoại-android--ios)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 Ai hay dùng Wi-Fi ở trường KHTN (cả Nguyễn Văn Cừ lẫn Linh Trung) chắc đều thấy khá phiền vụ mỗi lần mở máy, đổi phòng học hoặc lâu lâu bị rớt phiên là phải mở trình duyệt tick lại điều khoản (mạng Student/Public) hoặc gõ lại ID với mật khẩu (mạng Teacher). Mình làm công cụ nhỏ này để nó nằm gọn dưới khay hệ thống (góc dưới bên phải màn hình) và tự đăng nhập lại giúp mỗi khi cần.
 
 Tool viết bằng Rust gọi thẳng Win32 API nên chỉ có đúng 1 file `AutoLogNet.exe` khoảng 230 KB, không cần cài thêm môi trường gì, ăn tầm 2-3 MB RAM và không mở trình duyệt ngầm.
 
-## Cách tải và dùng
+## Cách tải và dùng trên Windows
 
 1. Tải file `AutoLogNet.exe` mới nhất ở mục [Releases](https://github.com/nvhl/HCMUS-auto-net-log/releases/latest) rồi cất vào một thư mục cố định trên máy (ví dụ `D:\Tools\AutoLogNet.exe`).
 
@@ -18,6 +19,13 @@ Tool viết bằng Rust gọi thẳng Win32 API nên chỉ có đúng 1 file `Au
 2. Mở `AutoLogNet.exe`, lần đầu tiên cửa sổ Cài đặt sẽ hiện ra:
    - Nếu bạn là sinh viên chỉ dùng `HCMUS-STUDENT`, `HCMUS-PUBLIC`, `HCMUS-Phonghoc`, `HCMUS-HoiTruong`... thì cứ **để trống** 2 ô tên đăng nhập và mật khẩu, tick thêm **Khởi động cùng Windows** nếu muốn rồi bấm **Lưu & Thử ngay** là xong.
    - Nếu dùng mạng cần tài khoản như `HCMUS-TEACHER` thì điền ID và mật khẩu vào 1 lần rồi bấm **Lưu & Thử ngay**.
+
+## Bản cho điện thoại (Android & iOS)
+
+Nếu bạn muốn tự động đăng nhập Wi-Fi trường trên điện thoại hay máy tính bảng thì có thể ghé qua dùng bản mobile do bạn mình phát triển tại [Nongg24/HCMUS-auto-net-log-mobile](https://github.com/Nongg24/HCMUS-auto-net-log-mobile):
+
+- Trên **Android**: cài trực tiếp file `.apk`, tự đăng nhập được kể cả khi đang bật sẵn 4G/5G, không đòi quyền vị trí (GPS) và có nút bấm nhanh ngay trên thanh thông báo.
+- Trên **iPhone / iPad (iOS)**: chạy miễn phí qua Scriptable kết hợp Phím tắt (Shortcuts Automation) nên không lo hết hạn chứng chỉ sau 7 ngày, có hỗ trợ thêm Widget ngoài màn hình chính.
 
 ## Cách hoạt động & vài lưu ý nhỏ
 
