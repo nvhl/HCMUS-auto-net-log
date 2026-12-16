@@ -1,5 +1,8 @@
 use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::ptr;
+use std::time::Duration;
 
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -13,7 +16,7 @@ use windows_sys::Win32::Networking::WinHttp::{
 
 use crate::config::to_wide_null;
 
-const USER_AGENT: &str = "AutoLogNet/0.1";
+const USER_AGENT: &str = "AutoLogNet/1.0";
 const FALLBACK_PORTS: [u16; 5] = [8002, 8000, 8001, 8003, 8004];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,10 +44,9 @@ impl PortalOrigin {
         let (scheme_https, rest) =
             if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
                 (true, r)
-            } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
-                (false, r)
             } else {
-                return None;
+                let r = strip_prefix_ignore_ascii_case(trimmed, "http://")?;
+                (false, r)
             };
 
         let authority_end = rest
@@ -530,6 +532,236 @@ fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
     Some(String::from_utf16_lossy(trimmed))
 }
 
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, pos + 4));
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some((pos, pos + 2));
+    }
+    None
+}
+
+fn parse_header_meta(header_str: &str) -> (Option<usize>, bool) {
+    let mut content_length = None;
+    let mut is_chunked = false;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+    (content_length, is_chunked)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel_end) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[i..i + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        i += rel_end + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        let end = (i + chunk_size).min(raw.len());
+        out.extend_from_slice(&raw[i..end]);
+        i = end;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    out
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, PortalError> {
+    let (hdr_end, body_start) = find_header_end(raw)
+        .ok_or_else(|| PortalError::Parse("Phản hồi HTTP thiếu phần header".into()))?;
+    let header_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let status_line = header_str
+        .lines()
+        .next()
+        .ok_or_else(|| PortalError::Parse("Phản hồi HTTP rỗng".into()))?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| PortalError::Parse("Không đọc được HTTP status code".into()))?;
+
+    let mut location = None;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("location") {
+                let loc = v.trim();
+                if !loc.is_empty() {
+                    location = Some(loc.to_string());
+                }
+            }
+        }
+    }
+
+    let (_, is_chunked) = parse_header_meta(&header_str);
+    let body_raw = &raw[body_start..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+
+    Ok(HttpResponse {
+        status_code,
+        location,
+        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+    })
+}
+
+fn resolve_addrs_ipv4_first(host: &str, port: u16) -> Result<Vec<SocketAddr>, PortalError> {
+    if let Ok(ip4) = host.parse::<Ipv4Addr>() {
+        return Ok(vec![SocketAddr::from((ip4, port))]);
+    }
+    let mut addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| PortalError::Network(format!("DNS thất bại ({host}): {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(PortalError::Network(format!(
+            "Không tìm thấy IP cho {host}"
+        )));
+    }
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    Ok(addrs)
+}
+
+fn tcp_http_request(
+    origin: &PortalOrigin,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    connect_timeout_ms: i32,
+) -> Result<HttpResponse, PortalError> {
+    let addrs = resolve_addrs_ipv4_first(&origin.host, origin.port)?;
+    let connect_dur = Duration::from_millis(connect_timeout_ms.max(200) as u64);
+    let io_dur = Duration::from_millis(connect_timeout_ms.max(2000) as u64);
+
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in addrs.into_iter().take(3) {
+        match TcpStream::connect_timeout(&addr, connect_dur) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        PortalError::Network(format!(
+            "TCP kết nối thất bại tới {}:{}: {}",
+            origin.host,
+            origin.port,
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
+    })?;
+
+    let _ = stream.set_read_timeout(Some(io_dur));
+    let _ = stream.set_write_timeout(Some(io_dur));
+
+    let host_header = if origin.port == 80 {
+        origin.host.clone()
+    } else {
+        format!("{}:{}", origin.host, origin.port)
+    };
+
+    let req_bytes = match body {
+        Some(b) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\nContent-Type: application/x-www-form-urlencoded; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        ),
+    };
+
+    stream
+        .write_all(req_bytes.as_bytes())
+        .map_err(|e| PortalError::Network(format!("Gửi HTTP thất bại: {e}")))?;
+
+    const MAX_RESP_BYTES: usize = 64 * 1024;
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut parsed_meta: Option<(usize, Option<usize>, bool)> = None;
+
+    while raw.len() < MAX_RESP_BYTES {
+        let to_read = chunk.len().min(MAX_RESP_BYTES - raw.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if parsed_meta.is_none() {
+                    if let Some((hdr_end, body_start)) = find_header_end(&raw) {
+                        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let (cl, is_chunked) = parse_header_meta(&hdr_str);
+                        parsed_meta = Some((body_start, cl, is_chunked));
+                    }
+                }
+                if let Some((body_start, content_len, is_chunked)) = parsed_meta {
+                    let body_slice = &raw[body_start..];
+                    if let Some(cl) = content_len {
+                        if body_slice.len() >= cl {
+                            break;
+                        }
+                    } else if is_chunked && body_slice.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+            Err(_) if parsed_meta.is_some() => break,
+            Err(e) => {
+                return Err(PortalError::Network(format!(
+                    "Đọc phản hồi HTTP thất bại: {e}"
+                )));
+            }
+        }
+    }
+
+    parse_http_response(&raw)
+}
+
+fn http_request(
+    origin: &PortalOrigin,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    disable_redirects: bool,
+    connect_timeout_ms: i32,
+) -> Result<HttpResponse, PortalError> {
+    if !origin.scheme_https {
+        tcp_http_request(origin, method, path, body, connect_timeout_ms)
+    } else {
+        winhttp_request(
+            origin,
+            method,
+            path,
+            body,
+            disable_redirects,
+            connect_timeout_ms,
+        )
+    }
+}
+
 pub fn probe_connectivity() -> ProbeResult {
     let probe_origin = PortalOrigin {
         scheme_https: false,
@@ -537,8 +769,7 @@ pub fn probe_connectivity() -> ProbeResult {
         port: 80,
     };
 
-    let Ok(resp) = winhttp_request(&probe_origin, "GET", "/connecttest.txt", None, true, 2000)
-    else {
+    let Ok(resp) = http_request(&probe_origin, "GET", "/connecttest.txt", None, true, 2000) else {
         return ProbeResult::Unreachable;
     };
 
@@ -565,7 +796,7 @@ pub fn check_portal_status(
     origin: &PortalOrigin,
     timeout_ms: i32,
 ) -> Result<PortalStatus, PortalError> {
-    let resp = winhttp_request(
+    let resp = http_request(
         origin,
         "POST",
         "/api/captiveportal/access/status/",
@@ -588,7 +819,7 @@ pub fn submit_portal_logon(
     password: &str,
 ) -> Result<PortalStatus, PortalError> {
     let body = encode_form_body(user, password);
-    let resp = winhttp_request(
+    let resp = http_request(
         origin,
         "POST",
         "/api/captiveportal/access/logon/",
@@ -605,31 +836,78 @@ pub fn submit_portal_logon(
     parse_status_json(&resp.body)
 }
 
+pub fn verify_and_refresh_ncsi() -> ProbeResult {
+    let result = probe_connectivity();
+    if result == ProbeResult::Online {
+        let probe_origin = PortalOrigin {
+            scheme_https: false,
+            host: "www.msftconnecttest.com".to_string(),
+            port: 80,
+        };
+        let _ = http_request(&probe_origin, "GET", "/redirect?refresh", None, true, 1200);
+    }
+    result
+}
+
+pub fn build_portal_candidates(
+    cached_origin: Option<&PortalOrigin>,
+    gateway_ip: Option<&str>,
+) -> Vec<PortalOrigin> {
+    let mut candidates: Vec<PortalOrigin> = Vec::new();
+    let gw_trimmed = gateway_ip.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(gw) = gw_trimmed {
+        if let Some(cached) = cached_origin {
+            if cached.host.eq_ignore_ascii_case(gw) {
+                candidates.push(cached.clone());
+            } else {
+                candidates.push(PortalOrigin {
+                    scheme_https: cached.scheme_https,
+                    host: gw.to_string(),
+                    port: cached.port,
+                });
+            }
+        }
+        for &port in &FALLBACK_PORTS {
+            let candidate = PortalOrigin {
+                scheme_https: false,
+                host: gw.to_string(),
+                port,
+            };
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if let Some(cached) = cached_origin {
+            if !candidates.contains(cached) {
+                candidates.push(cached.clone());
+            }
+        }
+    } else if let Some(cached) = cached_origin {
+        candidates.push(cached.clone());
+    }
+
+    candidates
+}
+
+pub fn check_known_portal_fast(
+    cached_origin: Option<&PortalOrigin>,
+    gateway_ip: Option<&str>,
+) -> Option<(PortalOrigin, PortalStatus)> {
+    let gw_trimmed = gateway_ip.map(str::trim).filter(|s| !s.is_empty())?;
+    cached_origin?;
+    let first = build_portal_candidates(cached_origin, Some(gw_trimmed))
+        .into_iter()
+        .next()?;
+    let status = check_portal_status(&first, 600).ok()?;
+    Some((first, status))
+}
+
 pub fn discover_portal_fallback(
     cached_origin: Option<&PortalOrigin>,
     gateway_ip: Option<&str>,
 ) -> Option<(PortalOrigin, PortalStatus)> {
-    let mut candidates: Vec<PortalOrigin> = Vec::new();
-    if let Some(cached) = cached_origin {
-        candidates.push(cached.clone());
-    }
-    if let Some(gw) = gateway_ip {
-        let gw_trimmed = gw.trim();
-        if !gw_trimmed.is_empty() {
-            for &port in &FALLBACK_PORTS {
-                let candidate = PortalOrigin {
-                    scheme_https: false,
-                    host: gw_trimmed.to_string(),
-                    port,
-                };
-                if !candidates.contains(&candidate) {
-                    candidates.push(candidate);
-                }
-            }
-        }
-    }
-
-    for candidate in candidates {
+    for candidate in build_portal_candidates(cached_origin, gateway_ip) {
         if let Ok(status) = check_portal_status(&candidate, 800) {
             return Some((candidate, status));
         }
@@ -640,7 +918,6 @@ pub fn discover_portal_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
@@ -835,6 +1112,61 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_build_portal_candidates_prefers_current_gateway_with_cached_port() {
+        let old_cached = PortalOrigin {
+            scheme_https: false,
+            host: "10.232.0.1".to_string(),
+            port: 8000,
+        };
+        let list = build_portal_candidates(Some(&old_cached), Some("10.234.0.1"));
+        assert_eq!(list[0].host, "10.234.0.1");
+        assert_eq!(list[0].port, 8000);
+        assert_eq!(list[1].host, "10.234.0.1");
+        assert_eq!(list[1].port, 8002);
+        // Stale cross-subnet cached host is kept only as last resort
+        assert_eq!(list.last().unwrap(), &old_cached);
+
+        // Exact gateway match stays #1 with no duplicate
+        let same_cached = PortalOrigin {
+            scheme_https: false,
+            host: "10.234.0.1".to_string(),
+            port: 8002,
+        };
+        let list2 = build_portal_candidates(Some(&same_cached), Some("10.234.0.1"));
+        assert_eq!(list2[0], same_cached);
+        assert_eq!(list2.iter().filter(|c| *c == &same_cached).count(), 1);
+    }
+
+    #[test]
+    fn test_parse_http_response_plain_and_redirect() {
+        let ok_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nMicrosoft Connect Test";
+        let ok = parse_http_response(ok_raw).unwrap();
+        assert_eq!(ok.status_code, 200);
+        assert_eq!(ok.body, "Microsoft Connect Test");
+        assert_eq!(ok.location, None);
+
+        let redir_raw = b"HTTP/1.1 302 Found\r\nLocation: http://10.234.0.1:8002/index.html\r\nContent-Length: 0\r\n\r\n";
+        let redir = parse_http_response(redir_raw).unwrap();
+        assert_eq!(redir.status_code, 302);
+        assert_eq!(
+            redir.location.as_deref(),
+            Some("http://10.234.0.1:8002/index.html")
+        );
+    }
+
+    #[test]
+    fn test_parse_http_response_chunked_json() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n12\r\n{\"clientState\":\"AU\r\n15\r\nTHORIZED\",\"zoneid\":2}\r\n0\r\n\r\n";
+        let resp = parse_http_response(raw).unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, r#"{"clientState":"AUTHORIZED","zoneid":2}"#);
+        assert_eq!(
+            parse_status_json(&resp.body).unwrap(),
+            PortalStatus::Authorized { user_name: None }
+        );
     }
 
     #[test]

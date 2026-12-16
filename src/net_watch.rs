@@ -3,14 +3,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, GetAdaptersAddresses, NotifyIpInterfaceChange,
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    NotifyNetworkConnectivityHintChange, NotifyUnicastIpAddressChange, GAA_FLAG_INCLUDE_GATEWAYS,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    IP_ADAPTER_ADDRESSES_LH, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::NetworkManagement::WiFi::{
@@ -23,21 +24,35 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
     WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows_sys::Win32::Networking::WinSock::{
+    NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintLocalAccess,
+    AF_INET, NL_NETWORK_CONNECTIVITY_HINT, SOCKADDR_IN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{credentials_fingerprint, matches_ssid, AppConfig, Credentials};
 use crate::portal::{
-    check_portal_status, discover_portal_fallback, probe_connectivity, submit_portal_logon,
-    AuthType, PortalOrigin, PortalStatus, ProbeResult,
+    check_known_portal_fast, check_portal_status, discover_portal_fallback, probe_connectivity,
+    submit_portal_logon, verify_and_refresh_ncsi, AuthType, PortalOrigin, PortalStatus,
+    ProbeResult,
 };
-use crate::state::{LoginDecision, SessionTracker, TrayVisual, UiSnapshot};
+use crate::state::{
+    LoginDecision, ScheduleAction, SessionTracker, TrayVisual, UiSnapshot, WaitScheduler,
+};
+use crate::ui::trim_working_set;
 
 pub const WM_APP_STATE_UPDATED: u32 = 0x8000 + 2;
 
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
-const POST_EVENT_DELAYS_MS: [u64; 3] = [400, 1500, 4000];
+const DEBOUNCE_QUIET_MS: u64 = 350;
+const DEBOUNCE_MAX_MS: u64 = 1500;
+const CONNECTIVITY_DEBOUNCE_QUIET_MS: u64 = 250;
+const CONNECTIVITY_DEBOUNCE_MAX_MS: u64 = 1000;
+const LOGON_BALLOON_COOLDOWN: Duration = Duration::from_secs(20);
 const IF_TYPE_IEEE80211: u32 = 71;
+
+pub fn is_wifi_luid_value(luid_value: u64) -> bool {
+    ((luid_value >> 48) as u32) == IF_TYPE_IEEE80211
+}
 
 #[derive(Debug, Clone)]
 pub struct WifiInfo {
@@ -49,6 +64,7 @@ pub struct WifiInfo {
 pub enum WakeReason {
     Idle,
     NetworkEvent,
+    ConnectivityLost,
     ManualCheck,
     ConfigUpdated,
     Shutdown,
@@ -102,8 +118,13 @@ impl SharedApp {
         if let Ok(mut guard) = lock.lock() {
             // Never overwrite Shutdown with a lower-priority event
             if *guard != WakeReason::Shutdown {
-                // Keep ManualCheck over NetworkEvent if already queued
-                if !(*guard == WakeReason::ManualCheck && reason == WakeReason::NetworkEvent) {
+                // Keep ManualCheck over background network/connectivity hints if already queued
+                let keep_manual = *guard == WakeReason::ManualCheck
+                    && matches!(
+                        reason,
+                        WakeReason::NetworkEvent | WakeReason::ConnectivityLost
+                    );
+                if !keep_manual {
                     *guard = reason;
                 }
             }
@@ -347,26 +368,67 @@ unsafe extern "system" fn wlan_notify_callback(
     }
 }
 
-unsafe extern "system" fn ip_interface_callback(
-    caller_context: *const c_void,
-    _row: *const MIB_IPINTERFACE_ROW,
-    _notification_type: MIB_NOTIFICATION_TYPE,
-) {
-    if caller_context.is_null() {
+fn signal_background_wake(context: *const c_void, reason: WakeReason) {
+    if context.is_null() {
         return;
     }
-    let signal = &*(caller_context as *const (Mutex<WakeReason>, Condvar));
+    let signal = unsafe { &*(context as *const (Mutex<WakeReason>, Condvar)) };
     if let Ok(mut guard) = signal.0.lock() {
-        if *guard != WakeReason::Shutdown && *guard != WakeReason::ManualCheck {
-            *guard = WakeReason::NetworkEvent;
+        if *guard != WakeReason::Shutdown
+            && *guard != WakeReason::ManualCheck
+            && *guard != WakeReason::ConfigUpdated
+        {
+            *guard = reason;
         }
         signal.1.notify_one();
     }
 }
 
+unsafe extern "system" fn ip_interface_callback(
+    caller_context: *const c_void,
+    row: *const MIB_IPINTERFACE_ROW,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if caller_context.is_null() || row.is_null() {
+        return;
+    }
+    if !is_wifi_luid_value((*row).InterfaceLuid.Value) {
+        return;
+    }
+    signal_background_wake(caller_context, WakeReason::NetworkEvent);
+}
+
+unsafe extern "system" fn unicast_ip_callback(
+    caller_context: *const c_void,
+    row: *const MIB_UNICASTIPADDRESS_ROW,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if caller_context.is_null() || row.is_null() {
+        return;
+    }
+    if !is_wifi_luid_value((*row).InterfaceLuid.Value) {
+        return;
+    }
+    signal_background_wake(caller_context, WakeReason::NetworkEvent);
+}
+
+unsafe extern "system" fn connectivity_hint_callback(
+    caller_context: *const c_void,
+    connectivity_hint: NL_NETWORK_CONNECTIVITY_HINT,
+) {
+    if caller_context.is_null() {
+        return;
+    }
+    if connectivity_hint.ConnectivityLevel == NetworkConnectivityLevelHintConstrainedInternetAccess
+        || connectivity_hint.ConnectivityLevel == NetworkConnectivityLevelHintLocalAccess
+    {
+        signal_background_wake(caller_context, WakeReason::ConnectivityLost);
+    }
+}
+
 pub fn spawn_network_worker(app: Arc<SharedApp>) -> JoinHandle<()> {
-    thread::spawn(move || {
-        // Register native WLAN & IPv4 interface change notifications
+    let run = move || {
+        // Register native WLAN, Wi-Fi IPv4 interface/address, and NCSI connectivity notifications
         let signal_clone = app.wake_signal.clone();
         let raw_ctx = Arc::into_raw(signal_clone);
 
@@ -403,63 +465,113 @@ pub fn spawn_network_worker(app: Arc<SharedApp>) -> JoinHandle<()> {
                 && !ip_notify_handle.is_null()
         };
 
+        let mut unicast_notify_handle: HANDLE = ptr::null_mut();
+        let unicast_ok = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_INET,
+                Some(unicast_ip_callback),
+                raw_ctx as *const c_void,
+                0,
+                &mut unicast_notify_handle,
+            ) == ERROR_SUCCESS
+                && !unicast_notify_handle.is_null()
+        };
+
+        let mut conn_hint_handle: HANDLE = ptr::null_mut();
+        let conn_hint_ok = unsafe {
+            NotifyNetworkConnectivityHintChange(
+                Some(connectivity_hint_callback),
+                raw_ctx as *const c_void,
+                0,
+                &mut conn_hint_handle,
+            ) == ERROR_SUCCESS
+                && !conn_hint_handle.is_null()
+        };
+
         let mut tracker = SessionTracker::default();
+        let mut scheduler = WaitScheduler::default();
         let mut next_reason = WakeReason::NetworkEvent;
-        let mut burst_index: Option<usize> = None;
+        let mut trimmed_for_steady_state = false;
 
         loop {
+            let mut manual = false;
             match next_reason {
                 WakeReason::Shutdown => break,
                 WakeReason::ConfigUpdated => {
                     tracker.clear_halts();
-                    burst_index = None;
+                    scheduler.on_manual_or_config();
                 }
                 WakeReason::ManualCheck => {
                     tracker.clear_halts();
-                    burst_index = None;
+                    scheduler.on_manual_or_config();
+                    manual = true;
                 }
                 WakeReason::NetworkEvent => {
-                    // Brief debounce so Windows finishes DHCP/routing after association
-                    if wait_interruptible(
+                    match debounce_network_events(
                         &app.wake_signal,
-                        Duration::from_millis(POST_EVENT_DELAYS_MS[0]),
-                    ) == Some(WakeReason::Shutdown)
-                    {
-                        break;
+                        Duration::from_millis(DEBOUNCE_QUIET_MS),
+                        Duration::from_millis(DEBOUNCE_MAX_MS),
+                    ) {
+                        Some(WakeReason::Shutdown) => break,
+                        Some(WakeReason::ManualCheck) => {
+                            tracker.clear_halts();
+                            scheduler.on_manual_or_config();
+                            manual = true;
+                        }
+                        Some(WakeReason::ConfigUpdated) => {
+                            tracker.clear_halts();
+                            scheduler.on_manual_or_config();
+                        }
+                        _ => {
+                            scheduler.on_network_event();
+                        }
                     }
-                    burst_index = Some(1);
+                }
+                WakeReason::ConnectivityLost => {
+                    match debounce_network_events(
+                        &app.wake_signal,
+                        Duration::from_millis(CONNECTIVITY_DEBOUNCE_QUIET_MS),
+                        Duration::from_millis(CONNECTIVITY_DEBOUNCE_MAX_MS),
+                    ) {
+                        Some(WakeReason::Shutdown) => break,
+                        Some(WakeReason::ManualCheck) => {
+                            tracker.clear_halts();
+                            scheduler.on_manual_or_config();
+                            manual = true;
+                        }
+                        Some(WakeReason::ConfigUpdated) => {
+                            tracker.clear_halts();
+                            scheduler.on_manual_or_config();
+                        }
+                        _ => {
+                            scheduler.on_network_event();
+                        }
+                    }
                 }
                 WakeReason::Idle => {}
             }
 
-            let manual = next_reason == WakeReason::ManualCheck;
-            let eval = evaluate_once(&app, &mut tracker, manual);
+            let prefer_local_portal = manual
+                || matches!(
+                    next_reason,
+                    WakeReason::NetworkEvent
+                        | WakeReason::ConnectivityLost
+                        | WakeReason::ConfigUpdated
+                )
+                || scheduler.is_stabilizing();
 
-            let wait_duration: Option<Duration> = match eval {
-                EvalOutcome::SleepIndefinitely => {
-                    burst_index = None;
-                    None
+            let action = evaluate_once(&app, &mut tracker, manual, prefer_local_portal);
+            let wait_duration = scheduler.next_wait(action);
+            let entering_steady = matches!(action, ScheduleAction::SleepIndefinitely)
+                || (matches!(action, ScheduleAction::Keepalive) && !scheduler.is_stabilizing());
+            if entering_steady {
+                if !trimmed_for_steady_state {
+                    trim_working_set();
+                    trimmed_for_steady_state = true;
                 }
-                EvalOutcome::Keepalive => {
-                    burst_index = None;
-                    Some(KEEPALIVE_INTERVAL)
-                }
-                EvalOutcome::RetrySoon => {
-                    if let Some(idx) = burst_index {
-                        if idx < POST_EVENT_DELAYS_MS.len() {
-                            let ms = POST_EVENT_DELAYS_MS[idx];
-                            burst_index = Some(idx + 1);
-                            Some(Duration::from_millis(ms))
-                        } else {
-                            burst_index = None;
-                            Some(KEEPALIVE_INTERVAL)
-                        }
-                    } else {
-                        Some(KEEPALIVE_INTERVAL)
-                    }
-                }
-            };
-
+            } else {
+                trimmed_for_steady_state = false;
+            }
             next_reason = wait_for_next_cycle(&app.wake_signal, wait_duration);
         }
 
@@ -484,34 +596,83 @@ pub fn spawn_network_worker(app: Arc<SharedApp>) -> JoinHandle<()> {
                 CancelMibChangeNotify2(ip_notify_handle);
             }
         }
+        if unicast_ok {
+            unsafe {
+                CancelMibChangeNotify2(unicast_notify_handle);
+            }
+        }
+        if conn_hint_ok {
+            unsafe {
+                CancelMibChangeNotify2(conn_hint_handle);
+            }
+        }
         unsafe {
             drop(Arc::from_raw(raw_ctx));
         }
-    })
+    };
+
+    thread::Builder::new()
+        .name("net-watch".to_string())
+        .stack_size(128 * 1024)
+        .spawn(run)
+        .expect("failed to spawn network worker")
 }
 
-fn wait_interruptible(
+/// Trailing-edge debounce: waits until `quiet_window` elapses with no new background network events,
+/// bounded by `max_wait`, while waking immediately on Shutdown/ManualCheck/ConfigUpdated.
+fn debounce_network_events(
     signal: &Arc<(Mutex<WakeReason>, Condvar)>,
-    duration: Duration,
+    quiet_window: Duration,
+    max_wait: Duration,
 ) -> Option<WakeReason> {
     let (lock, cvar) = &**signal;
+    let deadline = Instant::now() + max_wait;
     let Ok(mut guard) = lock.lock() else {
-        return None;
+        return Some(WakeReason::Shutdown);
     };
-    if *guard == WakeReason::Shutdown {
-        return Some(WakeReason::Shutdown);
+
+    loop {
+        match *guard {
+            WakeReason::Shutdown => return Some(WakeReason::Shutdown),
+            WakeReason::ManualCheck | WakeReason::ConfigUpdated => {
+                let r = *guard;
+                *guard = WakeReason::Idle;
+                return Some(r);
+            }
+            _ => {
+                *guard = WakeReason::Idle;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let step = quiet_window.min(deadline.saturating_duration_since(now));
+        let Ok((g, timeout_res)) = cvar.wait_timeout(guard, step) else {
+            return Some(WakeReason::Shutdown);
+        };
+        guard = g;
+
+        match *guard {
+            WakeReason::Shutdown => return Some(WakeReason::Shutdown),
+            WakeReason::ManualCheck | WakeReason::ConfigUpdated => {
+                let r = *guard;
+                *guard = WakeReason::Idle;
+                return Some(r);
+            }
+            WakeReason::NetworkEvent | WakeReason::ConnectivityLost => {
+                // Burst still arriving: reset quiet timer up to `max_wait`
+                *guard = WakeReason::Idle;
+                continue;
+            }
+            WakeReason::Idle => {
+                if timeout_res.timed_out() {
+                    return None;
+                }
+            }
+        }
     }
-    *guard = WakeReason::Idle;
-    let (mut g, _) = cvar.wait_timeout(guard, duration).ok()?;
-    let r = *g;
-    if r == WakeReason::Shutdown {
-        return Some(WakeReason::Shutdown);
-    }
-    if r != WakeReason::Idle {
-        *g = WakeReason::Idle;
-        return Some(r);
-    }
-    None
 }
 
 fn wait_for_next_cycle(
@@ -560,13 +721,12 @@ fn wait_for_next_cycle(
     }
 }
 
-enum EvalOutcome {
-    SleepIndefinitely,
-    Keepalive,
-    RetrySoon,
-}
-
-fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: bool) -> EvalOutcome {
+fn evaluate_once(
+    app: &Arc<SharedApp>,
+    tracker: &mut SessionTracker,
+    manual: bool,
+    prefer_local_portal: bool,
+) -> ScheduleAction {
     let cfg = app.config.lock().map(|c| c.clone()).unwrap_or_default();
     let creds = app.creds.lock().map(|c| c.clone()).unwrap_or_default();
 
@@ -576,7 +736,7 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
             status_line: "○ Chưa kết nối Wi-Fi".to_string(),
             tooltip: "AutoLogNet - Chưa kết nối Wi-Fi".to_string(),
         });
-        return EvalOutcome::SleepIndefinitely;
+        return ScheduleAction::SleepIndefinitely;
     };
 
     let ssid = wifi.ssid;
@@ -588,7 +748,7 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
             status_line: format!("○ Ngoài mạng trường ({ssid})"),
             tooltip: format!("AutoLogNet - Đang ngủ ({ssid})"),
         });
-        return EvalOutcome::SleepIndefinitely;
+        return ScheduleAction::SleepIndefinitely;
     }
 
     if !manual && !cfg.auto_login {
@@ -597,10 +757,86 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
             status_line: format!("○ {ssid} (Tạm tắt tự động)"),
             tooltip: format!("AutoLogNet - Tạm tắt ({ssid})"),
         });
-        return EvalOutcome::SleepIndefinitely;
+        return ScheduleAction::SleepIndefinitely;
     }
 
-    // Fast path: check Windows NCSI connecttest.txt
+    // DHCP hasn't assigned an IPv4 default gateway yet: retry quickly instead of burning DNS timeouts
+    if wifi.gateway_ipv4.is_none() {
+        app.update_snapshot(UiSnapshot {
+            visual: TrayVisual::Amber,
+            status_line: format!("● {ssid} (Đang chờ cấp IP...)"),
+            tooltip: format!("AutoLogNet - Đang chờ DHCP cho {ssid}"),
+        });
+        return if manual && !ssid_matched {
+            ScheduleAction::SleepIndefinitely
+        } else {
+            ScheduleAction::RetrySoon
+        };
+    }
+
+    let cached_origin = cfg
+        .get_cached_portal(&ssid)
+        .and_then(PortalOrigin::from_url);
+
+    // Zero-DNS local OPNsense gateway check first on connect/roam/drop/stabilize
+    if prefer_local_portal {
+        if let Some((origin, status)) =
+            check_known_portal_fast(cached_origin.as_ref(), wifi.gateway_ipv4.as_deref())
+        {
+            match status {
+                PortalStatus::Unauthorized { .. } => {
+                    return handle_portal_origin(
+                        app,
+                        tracker,
+                        &cfg,
+                        &creds,
+                        &ssid,
+                        origin,
+                        Some(status),
+                        manual,
+                        ssid_matched,
+                    );
+                }
+                PortalStatus::Authorized { user_name } => {
+                    cache_portal_origin(app, &ssid, &origin);
+                    match probe_connectivity() {
+                        ProbeResult::CaptivePortal(other) => {
+                            return handle_portal_origin(
+                                app,
+                                tracker,
+                                &cfg,
+                                &creds,
+                                &ssid,
+                                other,
+                                None,
+                                manual,
+                                ssid_matched,
+                            );
+                        }
+                        ProbeResult::Online | ProbeResult::Unreachable => {
+                            tracker.record_authorized(&ssid);
+                            let label = match user_name {
+                                Some(u) => format!("● {ssid} (Đã kết nối: {u})"),
+                                None => format!("● {ssid} (Đã kết nối)"),
+                            };
+                            app.update_snapshot(UiSnapshot {
+                                visual: TrayVisual::Green,
+                                status_line: label,
+                                tooltip: format!("AutoLogNet - {ssid} đã kết nối"),
+                            });
+                            return if manual && !ssid_matched {
+                                ScheduleAction::SleepIndefinitely
+                            } else {
+                                ScheduleAction::Keepalive
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard path: check Windows NCSI connecttest.txt
     match probe_connectivity() {
         ProbeResult::Online => {
             tracker.record_authorized(&ssid);
@@ -610,9 +846,9 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
                 tooltip: format!("AutoLogNet - {ssid} đã kết nối"),
             });
             if manual && !ssid_matched {
-                return EvalOutcome::SleepIndefinitely;
+                return ScheduleAction::SleepIndefinitely;
             }
-            EvalOutcome::Keepalive
+            ScheduleAction::Keepalive
         }
         ProbeResult::CaptivePortal(origin) => handle_portal_origin(
             app,
@@ -626,9 +862,6 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
             ssid_matched,
         ),
         ProbeResult::Unreachable => {
-            let cached_origin = cfg
-                .get_cached_portal(&ssid)
-                .and_then(PortalOrigin::from_url);
             if let Some((origin, status)) =
                 discover_portal_fallback(cached_origin.as_ref(), wifi.gateway_ipv4.as_deref())
             {
@@ -651,9 +884,9 @@ fn evaluate_once(app: &Arc<SharedApp>, tracker: &mut SessionTracker, manual: boo
                 tooltip: format!("AutoLogNet - Đang dò cổng mạng {ssid}"),
             });
             if manual && !ssid_matched {
-                EvalOutcome::SleepIndefinitely
+                ScheduleAction::SleepIndefinitely
             } else {
-                EvalOutcome::RetrySoon
+                ScheduleAction::RetrySoon
             }
         }
     }
@@ -670,7 +903,7 @@ fn handle_portal_origin(
     pre_status: Option<PortalStatus>,
     manual: bool,
     ssid_matched: bool,
-) -> EvalOutcome {
+) -> ScheduleAction {
     let status = match pre_status {
         Some(s) => s,
         None => match check_portal_status(&origin, 2500) {
@@ -682,9 +915,9 @@ fn handle_portal_origin(
                     tooltip: format!("AutoLogNet - Không kết nối được portal {ssid}"),
                 });
                 return if manual && !ssid_matched {
-                    EvalOutcome::SleepIndefinitely
+                    ScheduleAction::SleepIndefinitely
                 } else {
-                    EvalOutcome::RetrySoon
+                    ScheduleAction::RetrySoon
                 };
             }
         },
@@ -704,9 +937,9 @@ fn handle_portal_origin(
                 tooltip: format!("AutoLogNet - {ssid} đã kết nối"),
             });
             if manual && !ssid_matched {
-                EvalOutcome::SleepIndefinitely
+                ScheduleAction::SleepIndefinitely
             } else {
-                EvalOutcome::Keepalive
+                ScheduleAction::Keepalive
             }
         }
         PortalStatus::Unauthorized { auth_type } => {
@@ -718,7 +951,7 @@ fn handle_portal_origin(
                         status_line: format!("⚠ {ssid} (Chưa đồng ý điều khoản)"),
                         tooltip: "AutoLogNet - Mở Cài đặt để đồng ý điều khoản".to_string(),
                     });
-                    EvalOutcome::Keepalive
+                    ScheduleAction::Keepalive
                 }
                 LoginDecision::HaltedMissingCreds => {
                     app.update_snapshot(UiSnapshot {
@@ -733,7 +966,7 @@ fn handle_portal_origin(
                             true,
                         );
                     }
-                    EvalOutcome::Keepalive
+                    ScheduleAction::Keepalive
                 }
                 LoginDecision::HaltedAuthFailed => {
                     app.update_snapshot(UiSnapshot {
@@ -741,7 +974,7 @@ fn handle_portal_origin(
                         status_line: format!("⚠ {ssid} (Sai mật khẩu — đã tạm dừng)"),
                         tooltip: format!("AutoLogNet - Sai tài khoản/mật khẩu ({ssid})"),
                     });
-                    EvalOutcome::Keepalive
+                    ScheduleAction::Keepalive
                 }
                 LoginDecision::SkipInactive(msg) | LoginDecision::SkipDisabled(msg) => {
                     app.update_snapshot(UiSnapshot {
@@ -749,7 +982,7 @@ fn handle_portal_origin(
                         status_line: format!("○ {msg}"),
                         tooltip: format!("AutoLogNet - {msg}"),
                     });
-                    EvalOutcome::SleepIndefinitely
+                    ScheduleAction::SleepIndefinitely
                 }
                 LoginDecision::ProceedAnonymous => {
                     app.update_snapshot(UiSnapshot {
@@ -806,11 +1039,33 @@ fn perform_logon(
     pass: &str,
     manual: bool,
     ssid_matched: bool,
-) -> EvalOutcome {
+) -> ScheduleAction {
     match submit_portal_logon(origin, user, pass) {
         Ok(PortalStatus::Authorized { user_name }) => {
             cache_portal_origin(app, ssid, origin);
             tracker.record_authorized(ssid);
+
+            // Brief pause for OPNsense ipfw table update, then verify end-to-end Internet & nudge NCSI
+            thread::sleep(Duration::from_millis(250));
+            let mut probe = verify_and_refresh_ncsi();
+            if probe != ProbeResult::Online {
+                thread::sleep(Duration::from_millis(500));
+                probe = verify_and_refresh_ncsi();
+            }
+
+            if matches!(probe, ProbeResult::CaptivePortal(_)) {
+                app.update_snapshot(UiSnapshot {
+                    visual: TrayVisual::Amber,
+                    status_line: format!("● {ssid} (Phiên chưa ổn định, đang thử lại...)"),
+                    tooltip: format!("AutoLogNet - Đang giữ phiên {ssid}"),
+                });
+                return if manual && !ssid_matched {
+                    ScheduleAction::SleepIndefinitely
+                } else {
+                    ScheduleAction::RetrySoon
+                };
+            }
+
             let label = match user_name {
                 Some(ref u) => format!("● {ssid} (Đã kết nối: {u})"),
                 None if !user.is_empty() => format!("● {ssid} (Đã kết nối: {user})"),
@@ -821,15 +1076,17 @@ fn perform_logon(
                 status_line: label,
                 tooltip: format!("AutoLogNet - {ssid} đã kết nối"),
             });
-            app.queue_balloon(
-                "AutoLogNet",
-                format!("Đã tự động đăng nhập Wi-Fi {ssid}."),
-                false,
-            );
+            if tracker.should_notify_logon(ssid, Instant::now(), LOGON_BALLOON_COOLDOWN) {
+                app.queue_balloon(
+                    "AutoLogNet",
+                    format!("Đã tự động đăng nhập Wi-Fi {ssid}."),
+                    false,
+                );
+            }
             if manual && !ssid_matched {
-                EvalOutcome::SleepIndefinitely
+                ScheduleAction::SleepIndefinitely
             } else {
-                EvalOutcome::Keepalive
+                ScheduleAction::Stabilize
             }
         }
         Ok(PortalStatus::Unauthorized { .. }) => {
@@ -856,9 +1113,9 @@ fn perform_logon(
                 });
             }
             if manual && !ssid_matched {
-                EvalOutcome::SleepIndefinitely
+                ScheduleAction::SleepIndefinitely
             } else {
-                EvalOutcome::Keepalive
+                ScheduleAction::Keepalive
             }
         }
         Err(_) => {
@@ -868,9 +1125,9 @@ fn perform_logon(
                 tooltip: format!("AutoLogNet - Lỗi kết nối portal {ssid}"),
             });
             if manual && !ssid_matched {
-                EvalOutcome::SleepIndefinitely
+                ScheduleAction::SleepIndefinitely
             } else {
-                EvalOutcome::RetrySoon
+                ScheduleAction::RetrySoon
             }
         }
     }
@@ -883,5 +1140,52 @@ fn cache_portal_origin(app: &Arc<SharedApp>, ssid: &str, origin: &PortalOrigin) 
         if changed && (persisted || cfg.terms_accepted) {
             let _ = cfg.save_to_appdata();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_wifi_luid_filters_virtual_adapters() {
+        // Real Windows 11 Wi-Fi LUID (IfType 71 = 0x47 in bits 48..63)
+        assert!(is_wifi_luid_value(0x0047_0080_0000_0000));
+        // Tailscale / proprietary virtual adapter (IfType 53 = 0x35)
+        assert!(!is_wifi_luid_value(0x0035_0080_0000_0000));
+        // Ethernet / WSL vEthernet (IfType 6 = 0x06)
+        assert!(!is_wifi_luid_value(0x0006_0080_0000_0000));
+    }
+
+    #[test]
+    fn test_debounce_coalesces_event_burst_until_quiet() {
+        let signal = Arc::new((Mutex::new(WakeReason::NetworkEvent), Condvar::new()));
+        let sig_sender = signal.clone();
+
+        let producer = thread::spawn(move || {
+            for _ in 0..3 {
+                thread::sleep(Duration::from_millis(40));
+                if let Ok(mut g) = sig_sender.0.lock() {
+                    *g = WakeReason::NetworkEvent;
+                    sig_sender.1.notify_one();
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let res = debounce_network_events(
+            &signal,
+            Duration::from_millis(120),
+            Duration::from_millis(600),
+        );
+        let elapsed = start.elapsed();
+        producer.join().unwrap();
+
+        assert_eq!(res, None);
+        // Must wait past the 3x40ms burst + 120ms quiet window (at least ~200ms), not exit at 40ms
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "debounce exited too early after {elapsed:?}"
+        );
     }
 }

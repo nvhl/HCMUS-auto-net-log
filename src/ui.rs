@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -12,6 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HFONT, LOGPIXELSX,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -29,11 +31,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA,
     HICON, ICONINFO, IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETFONT,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    SPI_GETWORKAREA, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETFONT, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+static COMMON_CONTROLS_INIT: Once = Once::new();
+
+/// Asks Windows to trim cold initialization and closed-dialog pages from the process working set.
+pub fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 use crate::config::{
     is_autorun_enabled, load_credentials, save_credentials, set_autorun_enabled, to_wide_null,
@@ -109,6 +119,7 @@ impl TrayIcons {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SettingsControls {
     hwnd: HWND,
     edit_user: HWND,
@@ -122,20 +133,15 @@ struct SettingsControls {
 
 struct UiContext {
     app: Arc<SharedApp>,
+    hinstance: HINSTANCE,
     host_hwnd: HWND,
-    settings: SettingsControls,
+    settings: RefCell<Option<SettingsControls>>,
     icons: TrayIcons,
     msg_taskbar_created: u32,
 }
 
 pub fn run_ui_loop(app: Arc<SharedApp>, open_settings_on_start: bool) {
     unsafe {
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
-        };
-        InitCommonControlsEx(&icc);
-
         let hinstance = GetModuleHandleW(ptr::null());
         let taskbar_msg = RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
 
@@ -168,30 +174,34 @@ pub fn run_ui_loop(app: Arc<SharedApp>, open_settings_on_start: bool) {
         }
 
         let icons = TrayIcons::create();
-        let settings = create_settings_window(hinstance, host_hwnd, icons.green);
-
         let ctx = Box::new(UiContext {
             app: app.clone(),
+            hinstance,
             host_hwnd,
-            settings,
+            settings: RefCell::new(None),
             icons,
             msg_taskbar_created: taskbar_msg,
         });
         let ctx_ptr = Box::into_raw(ctx);
 
         SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, ctx_ptr as isize);
-        SetWindowLongPtrW((*ctx_ptr).settings.hwnd, GWLP_USERDATA, ctx_ptr as isize);
 
         app.set_notify_hwnd(host_hwnd);
         add_or_update_tray_icon(&*ctx_ptr, true);
 
         if open_settings_on_start {
-            show_settings_dialog(&*ctx_ptr);
+            show_settings_dialog(&*ctx_ptr, ctx_ptr);
+        } else {
+            trim_working_set();
         }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            let settings_hwnd = (*ctx_ptr).settings.hwnd;
+            let settings_hwnd = (*ctx_ptr)
+                .settings
+                .borrow()
+                .map(|s| s.hwnd)
+                .unwrap_or(ptr::null_mut());
             if !settings_hwnd.is_null()
                 && IsWindowVisible(settings_hwnd) != 0
                 && IsDialogMessageW(settings_hwnd, &msg) != 0
@@ -205,12 +215,7 @@ pub fn run_ui_loop(app: Arc<SharedApp>, open_settings_on_start: bool) {
         // Cleanup
         remove_tray_icon(host_hwnd);
         app.set_notify_hwnd(ptr::null_mut());
-        if !(*ctx_ptr).settings.hwnd.is_null() {
-            DestroyWindow((*ctx_ptr).settings.hwnd);
-        }
-        if !(*ctx_ptr).settings.font.is_null() {
-            DeleteObject((*ctx_ptr).settings.font);
-        }
+        close_settings_dialog(&*ctx_ptr);
         (*ctx_ptr).icons.destroy();
         drop(Box::from_raw(ctx_ptr));
     }
@@ -288,7 +293,7 @@ unsafe fn create_settings_window(
     let pos_y = work.top + ((work.bottom - work.top) - win_h) / 2;
 
     let class_w = to_wide_null(SETTINGS_WINDOW_CLASS);
-    let title_w = to_wide_null("AutoLogNet v1.0.0 - Cấu hình Wi-Fi HCMUS");
+    let title_w = to_wide_null("AutoLogNet v1.0.1 - Cấu hình Wi-Fi HCMUS");
 
     let hwnd = CreateWindowExW(
         0,
@@ -506,21 +511,58 @@ unsafe fn create_settings_window(
     }
 }
 
-unsafe fn show_settings_dialog(ctx: &UiContext) {
+unsafe fn ensure_settings_window(
+    ctx: &UiContext,
+    ctx_ptr: *mut UiContext,
+) -> Option<SettingsControls> {
+    if let Some(existing) = *ctx.settings.borrow() {
+        return Some(existing);
+    }
+    COMMON_CONTROLS_INIT.call_once(|| {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+    });
+    let created = create_settings_window(ctx.hinstance, ctx.host_hwnd, ctx.icons.green);
+    if created.hwnd.is_null() {
+        if !created.font.is_null() {
+            DeleteObject(created.font);
+        }
+        return None;
+    }
+    SetWindowLongPtrW(created.hwnd, GWLP_USERDATA, ctx_ptr as isize);
+    *ctx.settings.borrow_mut() = Some(created);
+    Some(created)
+}
+
+unsafe fn close_settings_dialog(ctx: &UiContext) {
+    let taken = ctx.settings.borrow_mut().take();
+    if let Some(s) = taken {
+        if !s.hwnd.is_null() {
+            DestroyWindow(s.hwnd);
+        }
+        if !s.font.is_null() {
+            DeleteObject(s.font);
+        }
+        trim_working_set();
+    }
+}
+
+unsafe fn show_settings_dialog(ctx: &UiContext, ctx_ptr: *mut UiContext) {
+    let Some(s) = ensure_settings_window(ctx, ctx_ptr) else {
+        return;
+    };
+
     let cfg = ctx.app.config.lock().map(|c| c.clone()).unwrap_or_default();
     let creds = load_credentials();
     let autorun = is_autorun_enabled();
 
+    SetWindowTextW(s.edit_user, to_wide_null(&creds.username).as_ptr());
+    SetWindowTextW(s.edit_pass, to_wide_null(&creds.password).as_ptr());
     SetWindowTextW(
-        ctx.settings.edit_user,
-        to_wide_null(&creds.username).as_ptr(),
-    );
-    SetWindowTextW(
-        ctx.settings.edit_pass,
-        to_wide_null(&creds.password).as_ptr(),
-    );
-    SetWindowTextW(
-        ctx.settings.edit_ssid,
+        s.edit_ssid,
         to_wide_null(&cfg.ssid_keywords_string()).as_ptr(),
     );
 
@@ -532,7 +574,7 @@ unsafe fn show_settings_dialog(ctx: &UiContext) {
         cfg.terms_accepted
     };
     SendMessageW(
-        ctx.settings.chk_terms,
+        s.chk_terms,
         BM_SETCHECK,
         if terms_checked {
             BST_CHECKED
@@ -542,7 +584,7 @@ unsafe fn show_settings_dialog(ctx: &UiContext) {
         0,
     );
     SendMessageW(
-        ctx.settings.chk_notify,
+        s.chk_notify,
         BM_SETCHECK,
         if cfg.show_notifications {
             BST_CHECKED
@@ -552,14 +594,14 @@ unsafe fn show_settings_dialog(ctx: &UiContext) {
         0,
     );
     SendMessageW(
-        ctx.settings.chk_autorun,
+        s.chk_autorun,
         BM_SETCHECK,
         if autorun { BST_CHECKED } else { BST_UNCHECKED },
         0,
     );
 
-    ShowWindow(ctx.settings.hwnd, SW_SHOW);
-    SetForegroundWindow(ctx.settings.hwnd);
+    ShowWindow(s.hwnd, SW_SHOW);
+    SetForegroundWindow(s.hwnd);
 }
 
 unsafe fn read_window_text(hwnd: HWND) -> String {
@@ -573,11 +615,13 @@ unsafe fn read_window_text(hwnd: HWND) -> String {
 }
 
 unsafe fn save_settings_from_dialog(ctx: &UiContext) {
-    let terms_checked =
-        SendMessageW(ctx.settings.chk_terms, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+    let Some(s) = *ctx.settings.borrow() else {
+        return;
+    };
+    let terms_checked = SendMessageW(s.chk_terms, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
     if !terms_checked {
         MessageBoxW(
-            ctx.settings.hwnd,
+            s.hwnd,
             to_wide_null(
                 "Bạn cần tích chọn đồng ý Điều khoản sử dụng Wi-Fi ĐH KHTN để công cụ có thể tự động đăng nhập.",
             )
@@ -588,12 +632,11 @@ unsafe fn save_settings_from_dialog(ctx: &UiContext) {
         return;
     }
 
-    let username = read_window_text(ctx.settings.edit_user).trim().to_string();
-    let password = read_window_text(ctx.settings.edit_pass);
-    let ssid_raw = read_window_text(ctx.settings.edit_ssid);
-    let show_notifications =
-        SendMessageW(ctx.settings.chk_notify, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
-    let autorun = SendMessageW(ctx.settings.chk_autorun, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+    let username = read_window_text(s.edit_user).trim().to_string();
+    let password = read_window_text(s.edit_pass);
+    let ssid_raw = read_window_text(s.edit_ssid);
+    let show_notifications = SendMessageW(s.chk_notify, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+    let autorun = SendMessageW(s.chk_autorun, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
 
     let mut keywords = AppConfig::parse_ssid_keywords(&ssid_raw);
     if keywords.is_empty() {
@@ -603,7 +646,7 @@ unsafe fn save_settings_from_dialog(ctx: &UiContext) {
     let creds = Credentials { username, password };
     if let Err(err) = save_credentials(&creds) {
         MessageBoxW(
-            ctx.settings.hwnd,
+            s.hwnd,
             to_wide_null(&err).as_ptr(),
             to_wide_null("AutoLogNet - Lỗi lưu mật khẩu").as_ptr(),
             MB_OK | MB_ICONWARNING,
@@ -619,7 +662,7 @@ unsafe fn save_settings_from_dialog(ctx: &UiContext) {
         cfg.show_notifications = show_notifications;
         if let Err(err) = cfg.save_to_appdata() {
             MessageBoxW(
-                ctx.settings.hwnd,
+                s.hwnd,
                 to_wide_null(&err).as_ptr(),
                 to_wide_null("AutoLogNet - Lỗi lưu cấu hình").as_ptr(),
                 MB_OK | MB_ICONWARNING,
@@ -634,7 +677,7 @@ unsafe fn save_settings_from_dialog(ctx: &UiContext) {
         *stored_creds = creds;
     }
 
-    ShowWindow(ctx.settings.hwnd, SW_HIDE);
+    close_settings_dialog(ctx);
     ctx.app.trigger_wake(WakeReason::ManualCheck);
 }
 
@@ -792,7 +835,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_APP_SHOW_SETTINGS => {
-                show_settings_dialog(ctx);
+                show_settings_dialog(ctx, ctx_ptr);
                 return 0;
             }
             WM_APP_QUIT => {
@@ -805,7 +848,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 if mouse_msg == WM_RBUTTONUP {
                     show_tray_context_menu(ctx);
                 } else if mouse_msg == WM_LBUTTONDBLCLK {
-                    show_settings_dialog(ctx);
+                    show_settings_dialog(ctx, ctx_ptr);
                 }
                 return 0;
             }
@@ -833,7 +876,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         let _ = set_autorun_enabled(next);
                     }
                     IDM_SETTINGS => {
-                        show_settings_dialog(ctx);
+                        show_settings_dialog(ctx, ctx_ptr);
                     }
                     IDM_EXIT => {
                         ctx.app.trigger_wake(WakeReason::Shutdown);
@@ -891,13 +934,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     save_settings_from_dialog(ctx);
                     return 0;
                 } else if cmd == IDC_BTN_CLOSE {
-                    ShowWindow(hwnd, SW_HIDE);
+                    close_settings_dialog(ctx);
                     return 0;
                 }
             }
             WM_CLOSE => {
-                // Hide settings window instead of terminating tray app
-                ShowWindow(hwnd, SW_HIDE);
+                // Destroy settings window to reclaim GDI/UI RAM without terminating tray app
+                close_settings_dialog(ctx);
                 return 0;
             }
             _ => {}

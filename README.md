@@ -8,7 +8,7 @@
 
 Ai hay dùng Wi-Fi ở trường KHTN (cả Nguyễn Văn Cừ lẫn Linh Trung) chắc đều thấy khá phiền vụ mỗi lần mở máy, đổi phòng học hoặc lâu lâu bị rớt phiên là phải mở trình duyệt tick lại điều khoản (mạng Student/Public) hoặc gõ lại ID với mật khẩu (mạng Teacher). Mình làm công cụ nhỏ này để nó nằm gọn dưới khay hệ thống (góc dưới bên phải màn hình) và tự đăng nhập lại giúp mỗi khi cần.
 
-Tool viết bằng Rust gọi thẳng Win32 API nên chỉ có đúng 1 file `AutoLogNet.exe` khoảng 230 KB, không cần cài thêm môi trường gì, ăn tầm 2-3 MB RAM và không mở trình duyệt ngầm.
+Tool viết bằng Rust gọi thẳng Win32 API nên chỉ có đúng 1 file `AutoLogNet.exe` khoảng 260 KB, không cần cài thêm môi trường gì, chạy ngầm ăn dưới 1 MB RAM và không mở trình duyệt ngầm.
 
 ## Cách tải và dùng trên Windows
 

@@ -1,5 +1,81 @@
+use std::time::{Duration, Instant};
+
 use crate::config::{credentials_fingerprint, matches_ssid, AppConfig, Credentials};
 use crate::portal::AuthType;
+
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const RETRY_DELAYS_MS: [u64; 4] = [800, 1500, 3000, 5000];
+pub const STABILIZE_DELAYS_SECS: [u64; 3] = [3, 6, 10];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleAction {
+    SleepIndefinitely,
+    Keepalive,
+    RetrySoon,
+    Stabilize,
+}
+
+#[derive(Debug, Default)]
+pub struct WaitScheduler {
+    retry_step: usize,
+    stabilize_step: usize,
+    in_stabilize: bool,
+}
+
+impl WaitScheduler {
+    pub fn on_network_event(&mut self) {
+        self.retry_step = 0;
+    }
+
+    pub fn on_manual_or_config(&mut self) {
+        self.retry_step = 0;
+    }
+
+    pub fn is_stabilizing(&self) -> bool {
+        self.in_stabilize
+    }
+
+    pub fn next_wait(&mut self, action: ScheduleAction) -> Option<Duration> {
+        match action {
+            ScheduleAction::SleepIndefinitely => {
+                self.retry_step = 0;
+                self.stabilize_step = 0;
+                self.in_stabilize = false;
+                None
+            }
+            ScheduleAction::RetrySoon => {
+                self.in_stabilize = false;
+                self.stabilize_step = 0;
+                if self.retry_step < RETRY_DELAYS_MS.len() {
+                    let ms = RETRY_DELAYS_MS[self.retry_step];
+                    self.retry_step += 1;
+                    Some(Duration::from_millis(ms))
+                } else {
+                    self.retry_step = 0;
+                    Some(KEEPALIVE_INTERVAL)
+                }
+            }
+            ScheduleAction::Stabilize => {
+                self.retry_step = 0;
+                self.in_stabilize = true;
+                self.stabilize_step = 1;
+                Some(Duration::from_secs(STABILIZE_DELAYS_SECS[0]))
+            }
+            ScheduleAction::Keepalive => {
+                self.retry_step = 0;
+                if self.in_stabilize && self.stabilize_step < STABILIZE_DELAYS_SECS.len() {
+                    let secs = STABILIZE_DELAYS_SECS[self.stabilize_step];
+                    self.stabilize_step += 1;
+                    Some(Duration::from_secs(secs))
+                } else {
+                    self.in_stabilize = false;
+                    self.stabilize_step = 0;
+                    Some(KEEPALIVE_INTERVAL)
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisual {
@@ -41,6 +117,7 @@ pub struct SessionTracker {
     auth_failed_halt: Option<(String, u64)>,
     missing_creds_notified_ssid: Option<String>,
     last_authorized_ssid: Option<String>,
+    last_logon_balloon: Option<(String, Instant)>,
 }
 
 impl SessionTracker {
@@ -129,6 +206,19 @@ impl SessionTracker {
     pub fn clear_halts(&mut self) {
         self.auth_failed_halt = None;
         self.missing_creds_notified_ssid = None;
+    }
+
+    pub fn should_notify_logon(&mut self, ssid: &str, now: Instant, cooldown: Duration) -> bool {
+        let should = !matches!(
+            &self.last_logon_balloon,
+            Some((prev_ssid, prev_time))
+                if prev_ssid.eq_ignore_ascii_case(ssid)
+                    && now.saturating_duration_since(*prev_time) < cooldown
+        );
+        if should {
+            self.last_logon_balloon = Some((ssid.to_string(), now));
+        }
+        should
     }
 }
 
@@ -274,5 +364,83 @@ mod tests {
             ),
             LoginDecision::NeedTermsConsent
         );
+    }
+
+    #[test]
+    fn test_wait_scheduler_retries_fast_even_from_keepalive() {
+        let mut sched = WaitScheduler::default();
+        // Steady-state keepalive first
+        assert_eq!(
+            sched.next_wait(ScheduleAction::Keepalive),
+            Some(KEEPALIVE_INTERVAL)
+        );
+        // Transient drop on keepalive tick must retry rapidly, NOT jump to 15s
+        assert_eq!(
+            sched.next_wait(ScheduleAction::RetrySoon),
+            Some(Duration::from_millis(800))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::RetrySoon),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::RetrySoon),
+            Some(Duration::from_millis(3000))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::RetrySoon),
+            Some(Duration::from_millis(5000))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::RetrySoon),
+            Some(KEEPALIVE_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn test_wait_scheduler_runs_stabilize_steps_then_keepalive() {
+        let mut sched = WaitScheduler::default();
+        assert_eq!(
+            sched.next_wait(ScheduleAction::Stabilize),
+            Some(Duration::from_secs(3))
+        );
+        assert!(sched.is_stabilizing());
+        assert_eq!(
+            sched.next_wait(ScheduleAction::Keepalive),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::Keepalive),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            sched.next_wait(ScheduleAction::Keepalive),
+            Some(KEEPALIVE_INTERVAL)
+        );
+        assert!(!sched.is_stabilizing());
+    }
+
+    #[test]
+    fn test_balloon_cooldown_suppresses_rapid_duplicates() {
+        let mut tracker = SessionTracker::default();
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(20);
+
+        assert!(tracker.should_notify_logon("HCMUS-TEACHER", t0, cooldown));
+        assert!(!tracker.should_notify_logon(
+            "HCMUS-TEACHER",
+            t0 + Duration::from_secs(5),
+            cooldown
+        ));
+        assert!(tracker.should_notify_logon(
+            "HCMUS-STUDENT",
+            t0 + Duration::from_secs(5),
+            cooldown
+        ));
+        assert!(tracker.should_notify_logon(
+            "HCMUS-STUDENT",
+            t0 + Duration::from_secs(26),
+            cooldown
+        ));
     }
 }

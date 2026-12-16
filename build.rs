@@ -12,6 +12,9 @@ fn main() {
 
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:app.manifest");
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:comctl32.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let ico_path = out_dir.join("autolognet.ico");
@@ -26,8 +29,8 @@ fn main() {
         r#"1 ICON "{ico_rc_path}"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,0,1,0
+PRODUCTVERSION 1,0,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -40,12 +43,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "HCMUS Open Source Community\0"
             VALUE "FileDescription", "AutoLogNet - Tu dong dang nhap Wi-Fi HCMUS\0"
-            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "FileVersion", "1.0.1.0\0"
             VALUE "InternalName", "AutoLogNet\0"
             VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "AutoLogNet.exe\0"
             VALUE "ProductName", "AutoLogNet\0"
-            VALUE "ProductVersion", "1.0.0\0"
+            VALUE "ProductVersion", "1.0.1\0"
         END
     END
     BLOCK "VarFileInfo"
